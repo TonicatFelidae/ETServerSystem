@@ -14,15 +14,17 @@ namespace ETServerSystem
         protected readonly JsonSerializerSettings jsonSettings;
         protected readonly IDeviceIdProvider deviceIdProvider;
         protected readonly IEncryptionProvider encryptionProvider;
-        
+        protected readonly IAuthTokenProvider authTokenProvider;
+
         private static readonly SemaphoreSlim _writeLock = new SemaphoreSlim(1, 1);
         protected bool _writesSuspended;
 
-        public ETHttpServerService(string baseUrl, IDeviceIdProvider deviceIdProvider, IEncryptionProvider encryptionProvider = null)
+        public ETHttpServerService(string baseUrl, IDeviceIdProvider deviceIdProvider, IEncryptionProvider encryptionProvider = null, IAuthTokenProvider authTokenProvider = null)
         {
             this.baseUrl = baseUrl.TrimEnd('/');
             this.deviceIdProvider = deviceIdProvider;
             this.encryptionProvider = encryptionProvider;
+            this.authTokenProvider = authTokenProvider;
 
             jsonSettings = new JsonSerializerSettings
             {
@@ -49,15 +51,63 @@ namespace ETServerSystem
             return _writesSuspended;
         }
 
-        public async Task<T> GetFromServerAsync<T>(string path, string caller = "Unknown") where T : new()
+        /// <summary>
+        /// Attaches the auth headers every request carries: the legacy x-device-id
+        /// (still read by the routes not yet on token auth) and, when a token
+        /// provider is present and logged in, Authorization: Bearer. Sending both
+        /// is safe — a token-only route ignores the device id and a device-id route
+        /// ignores the bearer — so the layer needs no per-route knowledge.
+        /// </summary>
+        protected void ApplyAuthHeaders(UnityWebRequest request)
         {
-            var url = $"{baseUrl}/{path}";
-            using var request = UnityWebRequest.Get(url);
             request.SetRequestHeader("x-device-id", DeviceId);
+            var token = authTokenProvider?.GetAccessToken();
+            if (!string.IsNullOrEmpty(token))
+                request.SetRequestHeader("Authorization", "Bearer " + token);
+        }
 
+        /// <summary>
+        /// Builds and sends a request, attaching auth headers. On a 401 (expired
+        /// access token) it refreshes once via the token provider and retries the
+        /// rebuilt request a single time; on a 403 it signals the ban to the
+        /// provider. The completed request is returned for the caller to inspect
+        /// and dispose (wrap in `using`).
+        /// </summary>
+        protected async Task<UnityWebRequest> SendWithAuthAsync(Func<UnityWebRequest> build)
+        {
+            var request = build();
+            ApplyAuthHeaders(request);
+            await SendOnceAsync(request);
+
+            if (request.responseCode == 401 && authTokenProvider != null)
+            {
+                var refreshed = await authTokenProvider.TryRefreshAsync();
+                if (refreshed)
+                {
+                    request.Dispose();
+                    request = build();
+                    ApplyAuthHeaders(request);
+                    await SendOnceAsync(request);
+                }
+            }
+
+            if (request.responseCode == 403)
+                authTokenProvider?.OnAuthRejected();
+
+            return request;
+        }
+
+        private static async Task SendOnceAsync(UnityWebRequest request)
+        {
             var operation = request.SendWebRequest();
             while (!operation.isDone)
                 await Task.Yield();
+        }
+
+        public async Task<T> GetFromServerAsync<T>(string path, string caller = "Unknown") where T : new()
+        {
+            var url = $"{baseUrl}/{path}";
+            using var request = await SendWithAuthAsync(() => UnityWebRequest.Get(url));
 
             if (request.result != UnityWebRequest.Result.Success)
             {
@@ -66,7 +116,7 @@ namespace ETServerSystem
             }
 
             var responseText = request.downloadHandler.text;
-            
+
             OnGetResponseReceived(path, responseText);
 
             var result = JsonConvert.DeserializeObject<T>(responseText, jsonSettings);
@@ -103,15 +153,14 @@ namespace ETServerSystem
                 }
                 var bodyBytes = Encoding.UTF8.GetBytes(payload);
 
-                using var request = new UnityWebRequest(url, "PUT");
-                request.uploadHandler = new UploadHandlerRaw(bodyBytes);
-                request.downloadHandler = new DownloadHandlerBuffer();
-                request.SetRequestHeader("Content-Type", "application/json");
-                request.SetRequestHeader("x-device-id", DeviceId);
-
-                var operation = request.SendWebRequest();
-                while (!operation.isDone)
-                    await Task.Yield();
+                using var request = await SendWithAuthAsync(() =>
+                {
+                    var req = new UnityWebRequest(url, "PUT");
+                    req.uploadHandler = new UploadHandlerRaw(bodyBytes);
+                    req.downloadHandler = new DownloadHandlerBuffer();
+                    req.SetRequestHeader("Content-Type", "application/json");
+                    return req;
+                });
 
                 if (request.result != UnityWebRequest.Result.Success)
                 {
@@ -137,15 +186,14 @@ namespace ETServerSystem
                 var json = body != null ? JsonConvert.SerializeObject(body, jsonSettings) : "{}";
                 var bodyBytes = Encoding.UTF8.GetBytes(json);
 
-                using var request = new UnityWebRequest(url, "POST");
-                request.uploadHandler = new UploadHandlerRaw(bodyBytes);
-                request.downloadHandler = new DownloadHandlerBuffer();
-                request.SetRequestHeader("Content-Type", "application/json");
-                request.SetRequestHeader("x-device-id", DeviceId);
-
-                var operation = request.SendWebRequest();
-                while (!operation.isDone)
-                    await Task.Yield();
+                using var request = await SendWithAuthAsync(() =>
+                {
+                    var req = new UnityWebRequest(url, "POST");
+                    req.uploadHandler = new UploadHandlerRaw(bodyBytes);
+                    req.downloadHandler = new DownloadHandlerBuffer();
+                    req.SetRequestHeader("Content-Type", "application/json");
+                    return req;
+                });
 
                 if (request.result != UnityWebRequest.Result.Success)
                 {
@@ -154,7 +202,7 @@ namespace ETServerSystem
                 }
 
                 var responseText = request.downloadHandler.text;
-                
+
                 OnPostResponseReceived(path, responseText);
 
                 var result = JsonConvert.DeserializeObject<TResponse>(responseText, jsonSettings);
@@ -173,12 +221,7 @@ namespace ETServerSystem
         public async Task DeleteFromServerAsync(string path, string caller = "Unknown")
         {
             var url = $"{baseUrl}/{path}";
-            using var request = UnityWebRequest.Delete(url);
-            request.SetRequestHeader("x-device-id", DeviceId);
-
-            var operation = request.SendWebRequest();
-            while (!operation.isDone)
-                await Task.Yield();
+            using var request = await SendWithAuthAsync(() => UnityWebRequest.Delete(url));
 
             if (request.result != UnityWebRequest.Result.Success)
             {
