@@ -31,10 +31,17 @@ namespace ETServerSystem
         Task<bool> TryRefreshAsync();
 
         /// <summary>
-        /// Called when the server answered 403 (a banned, non-whitelisted account).
-        /// Refreshing cannot recover from this — the ban bumped the token version —
-        /// so implementations should surface the ban rather than retry.
+        /// Called when the server answered 403. Refreshing cannot recover from a
+        /// ban — it bumped the token version — so implementations should surface
+        /// it rather than retry.
         /// </summary>
-        void OnAuthRejected();
+        /// <param name="responseBody">
+        /// The raw 403 body, when the caller has it. 403 is not a single
+        /// condition: the server uses it for a banned account, a hard IP/country
+        /// block, and a shadow ban that only closes the exchange gate. The body
+        /// carries the machine-readable reason, and implementations need it to
+        /// tell a session ban (kick the player) from a shadow ban (let them play).
+        /// </param>
+        void OnAuthRejected(string responseBody = null);
     }
 }

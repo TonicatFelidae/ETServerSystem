@@ -92,7 +92,7 @@ namespace ETServerSystem
             }
 
             if (request.responseCode == 403)
-                authTokenProvider?.OnAuthRejected();
+                authTokenProvider?.OnAuthRejected(request.downloadHandler?.text);
 
             return request;
         }
