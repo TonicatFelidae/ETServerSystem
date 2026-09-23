@@ -8,8 +8,56 @@ using Newtonsoft.Json;
 
 namespace ETServerSystem
 {
+    /// <summary>
+    /// What the last failed request said. The server's refusal envelope is
+    /// <c>{ statusCode, errorCode, message }</c>; a transport failure has
+    /// <see cref="HttpStatus"/> 0 and no code.
+    /// </summary>
+    public sealed class ServerFailure
+    {
+        public string Path;
+        public long HttpStatus;
+        /// <summary>The server registry code, 0 when the answer carried none.</summary>
+        public int ErrorCode;
+        public string Message;
+    }
+
     public class ETHttpServerService : IETHttpServerService
     {
+        /// <summary>
+        /// The most recent failure of this service's GET/POST/PUT/DELETE, null
+        /// after a success. Lets a caller that only got a null back still show
+        /// the server's error code. Read it right after the call that failed.
+        /// </summary>
+        public ServerFailure LastFailure { get; protected set; }
+
+        [Serializable]
+        private class FailureEnvelope
+        {
+            public int errorCode;
+            public string message;
+        }
+
+        /// <summary>For subclasses that issue their own requests: file the failure the same way.</summary>
+        protected void RecordFailure(string path, UnityWebRequest request)
+        {
+            var failure = new ServerFailure { Path = path, HttpStatus = request.responseCode };
+            var body = request.downloadHandler?.text;
+            if (!string.IsNullOrEmpty(body))
+            {
+                try
+                {
+                    var env = JsonConvert.DeserializeObject<FailureEnvelope>(body, jsonSettings);
+                    failure.ErrorCode = env?.errorCode ?? 0;
+                    failure.Message = env?.message;
+                }
+                catch (JsonException)
+                {
+                }
+            }
+            LastFailure = failure;
+        }
+
         protected readonly string baseUrl;
         protected readonly JsonSerializerSettings jsonSettings;
         protected readonly IDeviceIdProvider deviceIdProvider;
@@ -111,9 +159,11 @@ namespace ETServerSystem
 
             if (request.result != UnityWebRequest.Result.Success)
             {
+                RecordFailure(path, request);
                 Debug.LogError($"[ETHttpServerService] GET {path} failed (caller: {caller}): {request.error}");
                 return new T();
             }
+            LastFailure = null;
 
             var responseText = request.downloadHandler.text;
 
@@ -164,10 +214,12 @@ namespace ETServerSystem
 
                 if (request.result != UnityWebRequest.Result.Success)
                 {
+                    RecordFailure(path, request);
                     var responseBody = request.downloadHandler?.text ?? "(no body)";
                     Debug.LogError($"[ETHttpServerService] PUT {path} failed (caller: {caller}): {request.error}\nHTTP {request.responseCode} Response: {responseBody}");
                     return;
                 }
+                LastFailure = null;
 
                 Debug.Log($"[ETHttpServerService] PUT {path} (caller: {caller}) - {json.Length} bytes");
             }
@@ -197,9 +249,11 @@ namespace ETServerSystem
 
                 if (request.result != UnityWebRequest.Result.Success)
                 {
+                    RecordFailure(path, request);
                     Debug.LogError($"[ETHttpServerService] POST {path} failed (caller: {caller}): {request.error}");
                     return null;
                 }
+                LastFailure = null;
 
                 var responseText = request.downloadHandler.text;
 
@@ -225,9 +279,11 @@ namespace ETServerSystem
 
             if (request.result != UnityWebRequest.Result.Success)
             {
+                RecordFailure(path, request);
                 Debug.LogError($"[ETHttpServerService] DELETE {path} failed (caller: {caller}): {request.error}");
                 return;
             }
+            LastFailure = null;
 
             Debug.Log($"[ETHttpServerService] DELETE {path} (caller: {caller}) succeeded");
         }
